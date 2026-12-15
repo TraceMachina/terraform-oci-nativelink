@@ -1,0 +1,19 @@
+# The execution platform Buck2 offers actions to. The properties below are
+# matched by NativeLink's scheduler against what each worker advertises, so they
+# must agree with the worker pool's `advertises` block in the Terraform values.
+#
+# container-image is the one that bites: NativeLink matches it EXACTLY against
+# the worker's docker_image property. A worker started with a different image
+# tag is simply never selected, and the action queues forever with no error.
+
+load(":defs.bzl", "nativelink_platforms", "target_platform")
+
+nativelink_platforms(
+    name = "all",
+    visibility = ["PUBLIC"],
+)
+
+target_platform(
+    name = "linux_x86_64",
+    visibility = ["PUBLIC"],
+)

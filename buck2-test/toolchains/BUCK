@@ -1,0 +1,2 @@
+# No toolchains: every rule in this repo shells out to coreutils inside the
+# worker's container image.

@@ -1,0 +1,6 @@
+tenancy_ocid       = "ocid1.tenancy.oc1..REPLACE"
+compartment_ocid   = "ocid1.compartment.oc1..REPLACE"
+region             = "us-ashburn-1"
+oci_config_profile = "DEFAULT"
+api_allowed_cidrs  = ["203.0.113.0/24"]
+object_storage_user_ocid = "ocid1.user.oc1..REPLACE"

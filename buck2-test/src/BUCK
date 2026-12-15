@@ -1,0 +1,88 @@
+# Targets that exercise each distinct path through the cache, not a build that
+# happens to be large. Each one isolates something that can fail on its own.
+
+load(":defs.bzl", "remote_chain", "remote_gen")
+
+# ── 1. Does anything execute remotely at all ────────────────────────────────
+remote_gen(
+    name = "hello",
+    out = "hello.txt",
+    script = 'set -eu; echo "executed on $(uname -srm) as $(id -un)" > "$1"',
+    visibility = ["PUBLIC"],
+)
+
+# ── 2. Below cas.lowerStoreSizeThresholdBytes (4M) → routed to Redis ────────
+# size_partitioning ROUTES, it does not tier: this blob will live only in Redis,
+# so Redis eviction loses it permanently rather than falling back to the bucket.
+remote_gen(
+    name = "small_blob",
+    out = "small.bin",
+    script = 'set -eu; head -c 1048576 /dev/urandom > "$1"',
+    visibility = ["PUBLIC"],
+)
+
+# ── 3. Above the threshold → routed to OCI Object Storage ──────────────────
+# This is the target that proves the bucket credentials, the DigiCert CA bundle
+# and the postrendered `oci` provider all actually work. It is also the first
+# one to fail if the CA bundle is wrong, because the failure surfaces on a
+# multipart upload rather than at startup.
+remote_gen(
+    name = "large_blob",
+    out = "large.bin",
+    script = 'set -eu; head -c 33554432 /dev/urandom > "$1"',
+    visibility = ["PUBLIC"],
+)
+
+# ── 4. Compressible, to exercise the dedup path ─────────────────────────────
+remote_gen(
+    name = "compressible_blob",
+    out = "compressible.bin",
+    script = 'set -eu; yes "nativelink oci object storage dedup test" | head -c 16777216 > "$1"',
+    visibility = ["PUBLIC"],
+)
+
+# ── 5. A dependency chain: output of one action is input to the next ────────
+# Proves outputs land in CAS and are fetched back as inputs, which is the half
+# of the data path a single isolated action never touches.
+remote_chain(
+    name = "chained",
+    out = "chained.txt",
+    deps = [":small_blob", ":compressible_blob"],
+    script = 'set -eu; out="$1"; shift; wc -c "$@" > "$out"',
+    visibility = ["PUBLIC"],
+)
+
+# ── 6. Fan-out, to put several actions in flight at once ───────────────────
+# Concurrency is where the interesting failures live: a worker that handles one
+# action correctly can still corrupt shared staged inputs under parallelism.
+[
+    remote_gen(
+        name = "fan_{}".format(i),
+        out = "fan_{}.txt".format(i),
+        script = 'set -eu; head -c 4194304 /dev/urandom | sha256sum > "$1"',
+        visibility = ["PUBLIC"],
+    )
+    for i in range(16)
+]
+
+remote_chain(
+    name = "fanin",
+    out = "fanin.txt",
+    deps = [":fan_{}".format(i) for i in range(16)],
+    script = 'set -eu; out="$1"; shift; cat "$@" | sha256sum > "$out"',
+    visibility = ["PUBLIC"],
+)
+
+# Everything, for a single-command smoke test.
+remote_chain(
+    name = "all",
+    out = "all.txt",
+    deps = [
+        ":hello",
+        ":large_blob",
+        ":chained",
+        ":fanin",
+    ],
+    script = 'set -eu; out="$1"; shift; cat "$@" > "$out"',
+    visibility = ["PUBLIC"],
+)

@@ -1,0 +1,799 @@
+# NativeLink chart 1.8.6 (appVersion v1.9.4): full-feature deployment on OKE.
+#
+# Everything in tier "mvp" plus the on-prem Web UI, self-service API, BEP ETL,
+# Redis / Postgres / MongoDB, OCI Object Storage as the durable CAS backend, and
+# the chart's optional feature surface: OTel, dedup, existence cache, origin
+# events, bb-browser, historical resource hints, persistent workers, the worker
+# provisioner, HPAs, ServiceMonitors and ingress.
+#
+# OBJECT STORAGE: cas.cloudProvider "oci" is native to the chart since 1.2.1.
+# NativeLink reaches OCI through its S3-compatibility endpoint, derived from
+# cas.oci.namespace + cas.oci.region, and signs with SigV4 using an OCI Customer
+# Secret Key projected from cas.oci.credentialsSecret. The chart also exports
+# OCI_NAMESPACE / OCI_REGION / OCI_BUCKET to the CAS and to every worker,
+# provisioned or static. (Chart 1.2.0 needed a Helm post-renderer to rewrite the
+# aws provider into oci; that script is gone.)
+#
+# Rendered by Terraform from values/tier-full.yaml.tftpl.
+
+image:
+  repository: ghcr.io/tracemachina/nativelink
+  tag: "${nativelink_image_tag}"
+
+gatedImages:
+  registry: helm.nativelink.dev
+  pullSecret: ${pull_secret_name}
+
+serviceAccount:
+  create: true
+  name: "nativelink"
+  automount: true
+  annotations: {}
+
+# The chart's bundled ca-certs Secret holds Amazon and Starfield roots ONLY.
+# OCI Object Storage presents a DigiCert chain, so without a full bundle every
+# CAS write dies in the TLS handshake with UnknownIssuer — frequently not until
+# a large multipart upload begins, so a freshly installed cache looks healthy
+# right up until it is actually used.
+externalCaCertsSecretName: ${ca_certs_secret_name}
+
+# ── Registry-qualified image names ──────────────────────────────────────────
+# OKE nodes run cri-o with `short-name-mode = "enforcing"`, so an unqualified
+# reference is refused rather than resolved against a default registry:
+#
+#   Failed to inspect image "": short name mode is enforcing, but image name
+#   curlimages/curl:8.10.1 returns ambiguous list
+#
+# It surfaces as ImageInspectError, NOT ImagePullBackOff, and it is not a
+# credentials problem — the license-gated images pull fine. Since 1.2.1 every
+# image default in the chart is registry-qualified; the pins kept in this file
+# are belt-and-braces so a future chart default cannot regress this cluster.
+initWaitImage: "docker.io/busybox:1.36"
+
+internalMetricsEndpoint: true
+enableGrafanaDashboard: ${feature_monitoring}
+
+# ── OpenTelemetry ───────────────────────────────────────────────────────────
+# NativeLink exports OTLP/gRPC to this collector, which re-exposes the metrics
+# in Prometheus format. metricNamespace stays "nativelink" so the bundled
+# Grafana dashboard's nativelink_* queries resolve.
+otelCollector:
+  enabled: ${feature_monitoring}
+  image: "docker.io/otel/opentelemetry-collector-contrib:0.105.0"
+  replicaCount: 1
+  otlpGrpcPort: 4317
+  prometheusPort: 8889
+  metricNamespace: "nativelink"
+  serviceMonitor:
+    enabled: ${feature_monitoring}
+    scrapeInterval: 30s
+  nodeSelector:
+    nativelink.com/pool: system
+    kubernetes.io/os: linux
+
+cas:
+  replicaCount: ${cas_replicas}
+  logLevel: info
+
+  cloudProvider: "oci"
+  oci:
+    namespace: "${oci_namespace}"
+    region: "${oci_region}"
+    bucket: "${oci_bucket}"
+    storeNumShards: ${store_shards}
+    # Keys access-key-id / secret-access-key, holding an OCI Customer Secret
+    # Key (NOT an API signing key). The chart projects them as
+    # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, which the OCI store's default
+    # credential chain reads. All three of namespace/region/bucket are
+    # required: the endpoint host is built from them, and the chart fails the
+    # render if one is empty.
+    credentialsSecret: ${object_storage_secret_name}
+
+  resources:
+    limits:
+      cpu: "2"
+      memory: 4Gi
+      # Without this the CAS filesystem tier is an unbounded emptyDir on the
+      # node root disk. The eviction budget below is the CAS's own accounting;
+      # this is what stops a miscounted tier from taking the node down with it.
+      ephemeral-storage: ${cas_ephemeral_limit}Gi
+    requests:
+      cpu: "1"
+      memory: 2Gi
+      ephemeral-storage: ${cas_ephemeral_request}Gi
+
+  podAnnotations: {}
+
+  # A ReadWriteOnce block volume cannot be shared, so the CAS filesystem tier
+  # and horizontal scaling are mutually exclusive. With the HPA on, durability
+  # comes from Redis (small blobs) and Object Storage (large ones) instead —
+  # which is what makes replicas interchangeable in the first place.
+  persistentVolume:
+    enabled: ${cas_pvc_enabled}
+%{ if cas_pvc_enabled ~}
+    size: ${cas_pvc_size}Gi
+    storageClass: "oci-bv"
+%{ endif ~}
+
+  eviction:
+    acMemoryMaxBytes: "100mb"
+    acMemoryEvictBytes: "20mb"
+    acMemoryMaxCount: 150000
+    casMemoryMaxBytes: "1gb"
+    casMemoryEvictBytes: "200mb"
+    casMemoryMaxCount: 100000
+    casMemoryMaxBlobBytes: "16mb"
+    # Set in BOTH cases. Left unset the chart defaults to 50gb, which is a
+    # reasonable budget for a dedicated block volume and a node-killing one for
+    # an emptyDir shared with every other pod on the host.
+    casFsUpperMaxBytes: "${cas_fs_upper}gb"
+    casFsUpperEvictBytes: "${cas_fs_upper_evict}gb"
+    casFsMaxConcurrentWrites: 50
+
+  maxDecodingMessageSize: "64mb"
+
+  # Redis carries the AC, the scheduler backend and the BEP stream. It is also
+  # what gates BEP_STORE in the rendered config, so the UI's build history
+  # depends on it.
+  redis:
+    enabled: true
+    mode: sentinel
+    waitImage: "docker.io/busybox:1.36"
+
+  # Blobs under this go to Redis; at or above it they go to Object Storage.
+  # This ROUTES, it does not cache: a blob below the threshold exists only in
+  # Redis, so Redis eviction is permanent loss rather than a cache miss.
+  lowerStoreSizeThresholdBytes: "4M"
+
+  # ── Dedup + existence cache ───────────────────────────────────────────────
+  # Dedup chunks large blobs content-defined so a one-line change to a big
+  # artifact re-uploads a chunk instead of the whole object. considerExpiredAfterS
+  # (16d) must stay below any bucket lifecycle expiry, or the index will point at
+  # chunks the bucket has already deleted.
+  dedup:
+    enabled: ${feature_dedup}
+    sizePartitionThreshold: "4M"
+    minSize: "1M"
+    normalSize: "8M"
+    maxSize: "16M"
+    maxConcurrentFetchPerGet: 8
+    compression: true
+    indexMemoryMaxBytes: "256mb"
+    indexMemoryEvictBytes: "64mb"
+    maxRetryBufferPerRequest: "16mb"
+    considerExpiredAfterS: 1382400
+
+  # Remembers "this digest exists" so FindMissingBlobs stops round-tripping to
+  # Object Storage for blobs it just confirmed.
+  existenceCache:
+    enabled: ${feature_dedup}
+    maxCount: 10000000
+    maxSeconds: 1800
+
+  bep:
+    enabled: true
+    redisChannel: "BEP"
+    # MUST stay empty: CAS prefixes the stream key with this, and the ETL
+    # subscribes to the unprefixed key. A non-empty prefix makes the ETL read an
+    # always-empty stream, silently, with no error on either side.
+    redisKeyPrefix: ""
+    keyTtlSeconds: 86400
+    # No identity sidecar: builds name whoever the client says ran them.
+    identity: "off"
+    sendUserIdentity: false
+    maxDecodingMessageSize: "64mb"
+
+  # Per-request origin events. Also the source of *requested* CPU/memory for the
+  # historical-resource hint sync below. sendUserIdentity stays false: true puts
+  # a JWT-checking gRPC proxy in front of the CAS, which exits at startup with
+  # no OIDC issuer configured.
+  originEvents:
+    enabled: ${feature_hints}
+    redisChannel: "ORIGIN_EVENT"
+    keyTtlSeconds: 86400
+    sendUserIdentity: false
+
+  # Buildbarn browser: renders an action, its inputs and its outputs from the
+  # CAS. The worker config's success/failure message templates point build
+  # output at it, which is the only way to inspect a remote failure without
+  # cluster access.
+  bbbrowser:
+    enabled: ${feature_bbbrowser}
+
+  serviceMonitor:
+    enabled: ${feature_monitoring}
+
+  service:
+    type: ${cas_service_type}
+    grpcPort: 50051
+    # sessionAffinity is deliberately NOT set. OCI's cloud-controller rejects
+    # any LoadBalancer Service that sets affinity at all ("OCI only supports
+    # SessionAffinity \"None\" currently") and the Service never gets an
+    # address, which blocks the whole release. Chart 1.2.0 inferred ClientIP
+    # whenever cas.replicaCount > 1 and this file had to force "None"; since
+    # 1.2.1 affinity is opt-in and unset is the default, so nothing is needed.
+    #
+    # What affinity guarded against is real and remains unguarded here: a
+    # resumable ByteStream upload keeps partial state on the replica that took
+    # the first chunk, and a resume routed elsewhere fails with "Received out
+    # of order data. Got N, expected 0". If that appears during a build, set
+    # cas_replicas = 1; a single replica needs no affinity.
+%{ if cas_service_annotations != "" ~}
+    annotations:
+${cas_service_annotations}
+%{ endif ~}
+
+  rbe:
+    enabled: true
+    service:
+      type: ClusterIP
+      grpcPort: 50052
+    defaultCpuCount: "1000"
+    # Liveness heartbeat on the WORKER, not a runtime cap on the action: a
+    # worker that keeps renewing holds its lease indefinitely, which is what
+    # multi-hour actions require.
+    maxActionExecutingTimeoutS: ${max_action_executing_timeout}
+    clientActionTimeoutS: 300
+    maxJobRetries: 5
+    retainCompletedForS: 120
+
+    # Per-target CPU/memory hints, refreshed from the on-prem API's
+    # resource-hints view rather than hand-maintained. Needs originEvents for
+    # the requested-resource half of each hint.
+    historicalResources:
+      enabled: ${feature_hints}
+      refreshIntervalS: 30
+      cpuPropertyName: cpu_count
+      memoryPropertyName: memory_kb
+      hints: []
+      # Safe on a fresh install since chart 1.2.1. The init container used to
+      # block CAS startup until the on-prem API's resource-hints view returned
+      # data, which a first install can never satisfy (the account it reads is
+      # seeded by a post-install hook that waits for the release). It now gives
+      # up after sync.initTimeoutS (default 120) with an empty hints file and
+      # the sidecar keeps polling every intervalS, so the only cost of enabling
+      # it early is a two-minute CAS start on day one.
+      sync:
+        enabled: ${feature_hints_sync}
+        image: "docker.io/curlimages/curl:8.10.1"
+        intervalS: 60
+        numBuilds: 100
+
+    # Bazel remote persistent workers. This is the chart's ONLY knob for them
+    # and it is scheduler-side: it declares supports-workers,
+    # requires-worker-protocol, persistentWorkerKey and persistentWorkerTool
+    # as `ignore` platform properties. On NativeLink 1.6.6+ (the pinned image)
+    # the scheduler matches undeclared properties dynamically, so this is
+    # optional; it is kept on so the contract is explicit. The worker needs
+    # nothing: it decides per action from supports-workers=1, and its pool
+    # sizing is compiled in. The 1.2.0 knobs maxPersistentWorkers /
+    # idleTimeoutS / maxInstancesPerKey were read by nothing and fail the
+    # render since 1.2.1. Works with both worker modes; the provisioner
+    # pre-declares the same four keys as `priority` so a per-action
+    # persistentWorkerKey still claims a pool.
+    persistentWorkers:
+      enabled: ${feature_persistent_workers}
+
+  # Requires Redis + a cloud object store + metrics-server, and is incompatible
+  # with a ReadWriteOnce CAS filesystem tier — see persistentVolume above.
+  hpa:
+    enabled: ${feature_cas_hpa}
+    minReplicas: ${cas_replicas}
+    maxReplicas: ${cas_max_replicas}
+    targetCPUUtilizationPercentage: 85
+    scaleDownStabilizationWindowSeconds: 150
+
+  nodeSelector:
+    nativelink.com/pool: system
+    kubernetes.io/arch: amd64
+    kubernetes.io/os: linux
+
+workers:
+  casFsMaxBytes: 20G
+
+  # ONE global value, not per pool. The chart renders a single worker ConfigMap
+  # and reads this for every worker it creates, so a deployment that needs a
+  # short interactive cap AND a multi-day cap cannot express both here. See
+  # docs/BUCK2.md.
+  maxActionTimeout: ${max_action_timeout}
+  maxInflightTasks: ${worker_max_inflight}
+
+  grpc:
+    connectionsPerEndpoint: 5
+    rpcTimeoutS: 1200
+
+  podMonitor:
+    enabled: ${feature_monitoring}
+    scrapeInterval: 30s
+
+  # workers.persistentWorkers is left at the chart's defaults, which the worker
+  # sizes its process pool from. See cas.rbe.persistentWorkers for the switch.
+
+%{ if worker_mode == "static" ~}
+  specs:
+    - name: worker-1
+      initImage: ghcr.io/tracemachina/nativelink-worker-init
+      initImageTag: ""
+      replicas: ${worker_replicas}
+      podImage: "${worker_image}"
+      imagePullPolicy: IfNotPresent
+      logLevel: info
+      maxInflightTasks: ${worker_max_inflight}
+      podLabels: {}
+
+      nodeSelector:
+        nativelink.com/pool: worker
+        kubernetes.io/arch: amd64
+        kubernetes.io/os: linux
+
+      preferSpot: false
+      tolerations: []
+
+      podSecurityContext:
+        allowPrivilegeEscalation: false
+        privileged: false
+        readOnlyRootFilesystem: false
+        runAsNonRoot: false
+        runAsGroup: 0
+        runAsUser: 0
+        seccompProfile:
+          type: RuntimeDefault
+        capabilities:
+          drop:
+            - ALL
+
+      resources:
+        requests:
+          cpu: "${worker_cpu_request}"
+          memory: ${worker_memory_request}Gi
+          ephemeral-storage: ${worker_ephemeral}Gi
+        limits:
+          cpu: "${worker_cpu_limit}"
+          memory: ${worker_memory_limit}Gi
+          ephemeral-storage: ${worker_ephemeral_limit}Gi
+
+      configMapName: default-worker-config
+
+      platformProperties:
+        osFamily: "Linux"
+        containerImage: "${worker_image}"
+        cpuCount: ${worker_cpu_count}
+        cpuArch: ""
+        memoryKb: ${worker_memory_kb}
+        gpuCount: 0
+        ISA: "x86-64"
+
+      volumes:
+        - emptyDir: {}
+          name: work-volume
+      volumeMounts:
+        - mountPath: /tmp/nativelink
+          name: work-volume
+
+      hpa:
+        enabled: ${feature_worker_hpa}
+%{ if feature_worker_hpa ~}
+        minReplicas: ${worker_replicas}
+        maxReplicas: ${worker_max_replicas}
+        targetCPUUtilizationPercentage: 80
+%{ endif ~}
+
+  workerProvisioner:
+    enabled: false
+%{ else ~}
+  # Provisioner-managed workers. specs is empty on purpose: every worker pod is
+  # created by the provisioner from the pool definitions below. Static specs
+  # and the provisioner both creating pods would double-count capacity against
+  # the scheduler.
+  specs: []
+
+  workerProvisioner:
+    enabled: true
+    mode: ${provisioner_mode}
+    # The worker ConfigMap is named per pod template (podTemplates.build
+    # below). The 1.2.0 keys configMapName, organizationId, schedulerCpuScale
+    # and overAllocateCpu at this level were read by nothing and fail the
+    # render since 1.2.1; a pool declares what it advertises in `provides`.
+    initImage: ghcr.io/tracemachina/nativelink-worker-init
+    initImageTag: "${worker_init_tag}"
+    enableMaxInflightTasks: true
+    defaultMaxInFlight: ${worker_max_inflight}
+    decideIntervalS: 10
+    # Queued actions whose client has gone away never time out in the scheduler
+    # and would otherwise read as live demand forever, pinning the pool at its
+    # ceiling.
+    abandonedDemandAfterSecs: 900
+    postgresDatabase: provisioner
+    logLevel: info
+
+    nodeSelector:
+      nativelink.com/pool: system
+      kubernetes.io/arch: amd64
+      kubernetes.io/os: linux
+
+    podSecurityContext:
+      capabilities:
+        drop:
+          - ALL
+      readOnlyRootFilesystem: true
+      runAsNonRoot: true
+      runAsUser: 1000
+
+    defaults:
+      idleAfterSecs: 300
+      maxCreatesPerTick: 50
+      maxDrainsPerTick: 25
+      failureBackoffSecs: 300
+
+    podTemplates:
+      build:
+        configMapName: default-worker-config
+        command:
+          - /shared/nativelink
+        args:
+          - /worker-config/worker.json
+        env:
+          AWS_EC2_METADATA_DISABLED: 'true'
+          # OCI_NAMESPACE / OCI_REGION / OCI_BUCKET are NOT repeated here: with
+          # cas.cloudProvider "oci" the chart exports them to every provisioned
+          # worker from cas.oci.*, the same way it does for the CAS.
+        # Credentials cannot travel in `env` above, which is a plain string map,
+        # so they arrive through this Secret, which the chart appends to the
+        # pod's env_from (podTemplates[*].envFrom, first-class since 1.2.1).
+        # Its keys are named AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY because
+        # secretRef projects key names verbatim as variable names.
+        envFrom:
+          - secretRef:
+              name: ${object_storage_env_secret}
+        initContainers:
+          - name: nativelink-worker-init
+            image: ghcr.io/tracemachina/nativelink-worker-init:${worker_init_tag}
+            args:
+              - /shared/nativelink
+            resources:
+              requests:
+                cpu: 50m
+                memory: 100Mi
+              limits:
+                cpu: "1"
+                memory: 1Gi
+            volumeMounts:
+              - mountPath: /shared
+                name: shared
+        nodeSelector:
+          nativelink.com/pool: worker
+          kubernetes.io/arch: amd64
+          kubernetes.io/os: linux
+        resources:
+          requests:
+            cpu: "${worker_cpu_request}"
+            memory: ${worker_memory_request}Gi
+            ephemeral-storage: ${worker_ephemeral}Gi
+          limits:
+            cpu: "${worker_cpu_limit}"
+            memory: ${worker_memory_limit}Gi
+            ephemeral-storage: ${worker_ephemeral_limit}Gi
+        securityContext:
+          allowPrivilegeEscalation: false
+          privileged: false
+          readOnlyRootFilesystem: false
+          runAsGroup: 0
+          runAsNonRoot: false
+          runAsUser: 0
+          seccompProfile:
+            type: RuntimeDefault
+        serviceAccountName: nativelink
+        terminationGracePeriodSeconds: 300
+        volumes:
+          - emptyDir: {}
+            name: shared
+          - emptyDir: {}
+            name: work-volume
+        volumeMounts:
+          - mountPath: /shared
+            name: shared
+          - mountPath: /tmp/nativelink
+            name: work-volume
+
+    pools:
+      # The pod template is looked up by the pool id, so this pool renders from
+      # podTemplates.build above.
+      - id: build
+        # The toolchain image is whatever each action names, and it changes
+        # without warning, so it cannot be pinned here. The pod advertises it
+        # verbatim so the scheduler's exact docker_image match can find it.
+        imageFromDemand: true
+        maxInflightTasks: ${worker_max_inflight}
+        minWorkers: ${provisioner_min_workers}
+        maxWorkers: ${provisioner_max_workers}
+        # These keys MUST be the property names this chart actually uses, which
+        # are workers.workerProvisioner.propertyNames: container-image,
+        # cpu_count, gpu_count, memory_kb. A pool advertising different names
+        # (docker_image / cpu / ram, as some deployments configure) satisfies
+        # nothing, and the provisioner reports
+        #   No pools fulfill some properties: {"build": {"container-image"}}
+        # while the action queues forever.
+        #
+        # `provides` is what the pool can satisfy for matching; `advertises` is
+        # what the worker pod announces to the scheduler. container-image is
+        # empty in both because imageFromDemand supplies it per action.
+        provides:
+          OSFamily: Linux
+          ISA: x86-64
+          container-image: ''
+          cpu_count: ${worker_cpu_request}
+          gpu_count: 0
+          memory_kb: ${worker_memory_kb}
+        advertises:
+          OSFamily: Linux
+          ISA: x86-64
+          container-image: ''
+          cpu_count: ${worker_cpu_count}
+          gpu_count: 0
+          memory_kb: ${worker_memory_kb}
+%{ endif ~}
+
+# ── On-prem Web UI + self-service API + BEP ETL ─────────────────────────────
+webOnPrem:
+  enabled: true
+
+  ui:
+    replicaCount: 2
+    # apiUri / wsUri stay empty: the browser talks same-origin to the UI pod's
+    # nginx, which proxies /api/* to the API sidecar. Setting them points the
+    # browser at a separate origin and reopens CORS on the Go API.
+    apiUri: ""
+    wsUri: ""
+    service:
+      type: ${ui_service_type}
+      port: 80
+%{ if ui_service_annotations != "" ~}
+      annotations:
+${ui_service_annotations}
+%{ endif ~}
+    ingress:
+      enabled: ${feature_ingress}
+%{ if feature_ingress ~}
+      className: "nginx"
+%{ if ingress_acme_issuer != "" ~}
+      annotations:
+        cert-manager.io/cluster-issuer: "${ingress_acme_issuer}"
+%{ endif ~}
+      hosts:
+        - host: ${ui_host}
+          paths:
+            - path: /
+              pathType: Prefix
+%{ if ingress_tls_secret != "" ~}
+      tls:
+        - hosts: [${ui_host}]
+          secretName: ${ui_tls_secret}
+%{ endif ~}
+%{ endif ~}
+    nodeSelector:
+      nativelink.com/pool: system
+      kubernetes.io/os: linux
+
+  # OAuth2 is off unless an OIDC issuer was supplied. Turning it on without one
+  # puts an oauth2-proxy in front of the UI that cannot complete a login, which
+  # locks the dashboard rather than securing it.
+  oauth2:
+    enabled: ${feature_oauth2}
+%{ if feature_oauth2 ~}
+    identityProvider: "${oauth2_provider}"
+    clientId: "${oauth2_client_id}"
+    clientSecret: "${oauth2_client_secret}"
+    cookieSecret: "${oauth2_cookie_secret}"
+    oidcIssuerUrl: "${oauth2_issuer_url}"
+    redirectUrlBase: "${oauth2_redirect_url_base}"
+%{ if oauth2_user_claim != "" ~}
+    userClaim: "${oauth2_user_claim}"
+%{ endif ~}
+    cookieStorage: redis
+%{ endif ~}
+
+  selfServiceApi:
+    enabled: true
+    replicaCount: 2
+    authSidecar:
+      image:
+        repository: docker.io/nginxinc/nginx-unprivileged
+    accountId: "onprem"
+    extraEnvFromSecret: ${api_secret_name} # APP_ENC_KEY
+    # NL DB backs the Cognito cloud flow; on-prem does not use it.
+    nldb:
+      enabled: false
+    dbInit:
+      enabled: true
+      # In-cluster Bitnami Postgres serves plaintext. "require" would fail the
+      # Atlas migration Job outright.
+      sslMode: "disable"
+    seedAccount:
+      enabled: true
+      name: "On-Prem"
+    seedClaim:
+      enabled: true
+      id: "onprem-default"
+      contactEmail: "admin"
+    # Chart 1.2.5+. Lets the dashboard's Artifacts tab stream build outputs
+    # out of the CAS. The API dials the in-cluster Service directly, so this
+    # stays inside the VCN and needs no ingress.
+    #
+    # instanceName MUST equal what the build client sends: Buck2's
+    # [buck2_re_client] instance_name, Bazel's --remote_instance_name. Both
+    # are empty here, so this is empty. If a client ever sets one, change it
+    # here too or every download silently resolves nothing.
+    casDownloads:
+      endpoint: "grpc://${cas_service_name}:50051"
+      instanceName: ""
+    nodeSelector:
+      nativelink.com/pool: system
+      kubernetes.io/os: linux
+
+  bepEtl:
+    enabled: true
+    # The on-prem API image reads build data from `nativelink.build_data`
+    # HARDCODED — it does not honor BEP_SCHEMA. With the chart's "bep" default
+    # the dashboard 500s with "relation nativelink.build_data does not exist".
+    # Safe here only because the Postgres role below is NOT "nativelink":
+    # matching them would put this schema on the role's default search_path and
+    # make the API's unqualified DDL resolve to the wrong tables, which panics
+    # the Atlas migration.
+    postgresSchema: "nativelink"
+    redis:
+      channel: "BEP"
+      mode: "sentinel"
+    # Off, as in the chart. The current ETL image's probe server is garbage
+    # collected after main() returns, so with probes on the kubelet SIGKILLs a
+    # healthy ETL roughly every 90 seconds. Turn on once the image holds its
+    # own reference to the server.
+    probes:
+      enabled: false
+    nodeSelector:
+      nativelink.com/pool: system
+      kubernetes.io/os: linux
+
+# ── In-cluster data stores ──────────────────────────────────────────────────
+redis:
+  enabled: true
+  architecture: replication
+  auth:
+    enabled: false
+    sentinel: false
+  metrics:
+    enabled: ${feature_monitoring}
+    # Bitnami moved bitnami/* to paid access in 2025; the exporter sidecar
+    # crash-loops on the chart's default path.
+    image:
+      repository: bitnamilegacy/redis-exporter
+    serviceMonitor:
+      enabled: ${feature_monitoring}
+  networkPolicy:
+    enabled: false
+  replica:
+    replicaCount: ${redis_replicas}
+    # maxmemory must track the memory request. Overriding extraFlags replaces
+    # the whole list, so the eviction policy and database count are repeated
+    # here rather than inherited.
+    extraFlags:
+      - --maxmemory-policy allkeys-lru
+      - --databases 10
+      - --maxmemory ${redis_maxmemory}gb
+    resources:
+      requests:
+        cpu: 500m
+        memory: ${redis_memory_request}Gi
+      limits:
+        cpu: 2
+        memory: ${redis_memory_limit}Gi
+    persistence:
+      # On by default here, unlike the chart. Redis holds the AC and every CAS
+      # blob under lowerStoreSizeThresholdBytes; without persistence a restart
+      # drops them and any BEP events the ETL has not yet consumed.
+      enabled: true
+      # OCI Block Volume floor.
+      size: 50Gi
+      storageClass: "oci-bv"
+    nodeSelector:
+      nativelink.com/pool: system
+      kubernetes.io/os: linux
+  sentinel:
+    enabled: true
+    quorum: 2
+    masterSet: mymaster
+    # Bitnami's 60s down-detection leaves a full minute with no promoted
+    # replica, during which every CAS Redis command blocks — long enough to trip
+    # the CAS liveness probe and restart it. Promote in ~5s instead.
+    downAfterMilliseconds: 5000
+    failoverTimeout: 18000
+
+postgresql:
+  enabled: true
+  image:
+    repository: bitnamilegacy/postgresql
+  architecture: standalone
+  auth:
+    # Empty so Bitnami creates <release>-postgresql from the credentials below,
+    # which is the exact Secret name the API and ETL templates read.
+    existingSecret: ""
+    username: "${postgres_user}"
+    password: "${postgres_password}"
+    postgresPassword: "${postgres_admin_password}"
+    database: nativelink
+  primary:
+    resourcesPreset: "none"
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: 2
+        memory: 4Gi
+    persistence:
+      enabled: true
+      size: 50Gi
+      storageClass: "oci-bv"
+    nodeSelector:
+      nativelink.com/pool: system
+      kubernetes.io/os: linux
+
+mongodb:
+  enabled: true
+  image:
+    repository: bitnamilegacy/mongodb
+  architecture: standalone
+  auth:
+    enabled: true
+    rootUser: root
+    # rootPassword left unset: Bitnami generates one and publishes it in the
+    # <release>-mongodb Secret, which the API and ETL templates already read.
+  persistence:
+    enabled: true
+    size: 50Gi
+    storageClass: "oci-bv"
+  nodeSelector:
+    nativelink.com/pool: system
+    kubernetes.io/os: linux
+
+# gRPC ingress for the CAS and the BEP endpoint. The CAS is also reachable
+# through its own network load balancer; this path exists so a single hostname
+# can front both, and so TLS can terminate somewhere other than the CAS itself.
+ingress:
+  enabled: ${feature_ingress}
+%{ if feature_ingress ~}
+  className: "nginx"
+  annotations:
+%{ if ingress_acme_issuer != "" ~}
+    cert-manager.io/cluster-issuer: "${ingress_acme_issuer}"
+%{ endif ~}
+    nginx.ingress.kubernetes.io/backend-protocol: GRPC
+    # A cache artifact has no size limit worth enforcing here, and an Execute
+    # stream outlives the default 60s read timeout by design.
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "10"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  hosts:
+    - host: ${cas_host}
+      paths:
+        - path: /
+          pathType: Prefix
+          service: cas
+          portName: grpc
+    - host: ${bes_host}
+      paths:
+        - path: /
+          pathType: Prefix
+          service: cas
+          portName: bep
+%{ if ingress_tls_secret != "" ~}
+  # buck2-report dials the bes. host as grpcs:// only; this is what lets it.
+  tls:
+    - hosts: [${cas_host}, ${bes_host}]
+      secretName: ${ingress_tls_secret}
+%{ endif ~}
+%{ endif ~}
+
+tests:
+  containerImage: "${worker_image}"
+  env: []

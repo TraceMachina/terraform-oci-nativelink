@@ -1,0 +1,43 @@
+# Buck2 client configuration for a NativeLink remote-execution backend.
+#
+# Everything here that is not obvious is load-bearing; see docs/BUCK2.md in this
+# repo for why. The endpoint values are placeholders — the Terraform module
+# prints the real ones as the `buck2_client_config` output.
+
+[cells]
+root = .
+prelude = prelude
+toolchains = toolchains
+platforms = platforms
+
+[cell_aliases]
+config = prelude
+fbcode = prelude
+fbsource = prelude
+buck = prelude
+
+[parser]
+target_platform_detector_spec = target:root//...->platforms//:linux_x86_64
+
+[build]
+execution_platforms = platforms//:all
+
+[buck2]
+# Remote-only. A local fallback would let an action "succeed" without ever
+# reaching a worker, which for a toolchain that exists only on the workers means
+# a green build that proved nothing.
+materializations = deferred
+
+[buck2_re_client]
+engine_address           = grpc://CAS_HOST:50051
+action_cache_address     = grpc://CAS_HOST:50051
+cas_address              = grpc://CAS_HOST:50051
+instance_name            =
+tls                      = false
+
+# Stock buck2 hardcodes ttl: 0 in its OSS RE client and never reads this value.
+# facebook/buck2#1273 plumbs it through and was closed WITHOUT being merged, so
+# on a stock binary this line is read and discarded. It is set anyway so that a
+# patched binary agrees with the server's AC retention, and so the intent is
+# recorded rather than rediscovered.
+cas_ttl_secs = 604800

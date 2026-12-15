@@ -1,0 +1,3 @@
+# buck2 daemon state, output tree and logs.
+buck-out/
+.buckd/
