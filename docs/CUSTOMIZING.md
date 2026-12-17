@@ -16,13 +16,13 @@ Start from an example:
 
 ## 1. Tenancy and access
 
-| Input                                        | Notes                                                                                                                                                                                                                                                                                                                        |
-| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tenancy_ocid`, `compartment_ocid`, `region` | Where everything lands. `region` must match the `oci` provider's and is also the SigV4 signing region for Object Storage. The module configures no providers: the examples set up `oci`, `kubernetes` and `helm`, including session-token auth.                                                                              |
-| `api_allowed_cidrs`                          | Who may reach the Kubernetes API and the CAS, UI and ingress load balancers. Required, unless the API is private and all three are off; `["0.0.0.0/0"]` opens them to the internet. Your egress address: `curl -s https://checkip.amazonaws.com`.                                                                            |
-| `nativelink_license_token`                   | Tier `"full"` only. It is the pull credential for the license-gated images (UI, API, ETL, provisioner, two CAS sidecars), not just for the chart artifact, so installing from a local chart path does not remove the need for it. Prefer `TF_VAR_nativelink_license_token` in the environment over writing it into the file. |
-| `ca_bundle_file`                             | Tier `"full"` only. A full CA bundle (`curl -fsSL https://curl.se/ca/cacert.pem -o ca-certificates.crt`). The chart's bundled roots are Amazon-only and OCI Object Storage presents a DigiCert chain; without this, writes fail their TLS handshake, usually on the first large upload rather than at startup.               |
-| `object_storage_user_ocid`                   | Tier `"full"` only. The IAM user that owns the Customer Secret Key the CAS uses for the bucket. Any build can read the key, so use a dedicated user with access to this bucket only.                                                                                                                                         |
+| Input                                        | Notes                                                                                                                                                                                                                                                                                                                                     |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tenancy_ocid`, `compartment_ocid`, `region` | Where everything lands. `region` must match the `oci` provider's and is also the SigV4 signing region for Object Storage. The module configures no providers: the examples set up `oci`, `kubernetes` and `helm`, including session-token auth.                                                                                           |
+| `api_allowed_cidrs`                          | Who may reach the Kubernetes API and the CAS, UI and ingress load balancers. Required, unless the API is private and all three are off; `["0.0.0.0/0"]` opens them to the internet. Your egress address: `curl -4 -s https://ipinfo.io/ip`, or open https://ipinfo.io/ip.                                                                 |
+| `nativelink_license_token`                   | Pull credential for the chart artifact (both tiers, when `chart_source` is an `oci://` ref) and the license-gated images in tier `"full"` (UI, API, ETL, provisioner, two CAS sidecars), so a local chart path drops it only for tier `"mvp"`. Prefer `TF_VAR_nativelink_license_token` in the environment over writing it into the file. |
+| `ca_bundle_file`                             | Tier `"full"` only. A full CA bundle (`curl -fsSL https://curl.se/ca/cacert.pem -o ca-certificates.crt`). The chart's bundled roots are Amazon-only and OCI Object Storage presents a DigiCert chain; without this, writes fail their TLS handshake, usually on the first large upload rather than at startup.                            |
+| `object_storage_user_ocid`                   | Tier `"full"` only. The IAM user that owns the Customer Secret Key the CAS uses for the bucket. Any build can read the key, so use a dedicated user with access to this bucket only.                                                                                                                                                      |
 
 ## 2. Shape of the deployment
 
@@ -54,18 +54,18 @@ and boot volume of the two node pools. Keep them AMD or Intel x86_64
 the chart pins `kubernetes.io/arch: amd64`, so Ampere (`A1.Flex`) nodes sit
 empty.
 
-Pod sizing is derived from the node sizing in `nativelink.tf` so that exactly
+Pod sizing is derived from the node sizing in `main.tf` so that exactly
 one worker pod fits per worker node; you normally change the pools, not the pod
 math. Two inputs adjust it directly:
 
-| Input                                     | Effect                                                                                                                                                                                                                                                                        |
-| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `worker_replicas_per_node`                | Static mode: worker pods per worker node.                                                                                                                                                                                                                                     |
-| `provisioner_workers.{min,max}`           | Provisioner mode: floor and ceiling of the pool. `max` above the node count lets the provisioner queue replacements during a node cycle, at the cost of a Pending pod while it waits. `min = 1` keeps one worker warm; see gotcha 10 in the reference for when you want that. |
-| `cas_pvc_size_gbs`, `cas_local_cache_gbs` | The CAS filesystem tier: on a block volume when the HPA is off, on the node disk when it is on. The eviction budgets are derived from these so the tier can never oversubscribe its volume.                                                                                   |
-| `cas_replicas`, `cas_max_replicas`        | CAS replica count and the HPA ceiling. Above 1 needs Redis and object storage.                                                                                                                                                                                                |
-| `redis_replicas`, `redis_memory_gbs`      | Redis sizing; `maxmemory` tracks the memory request.                                                                                                                                                                                                                          |
-| `max_action_timeout`                      | The only cap on action runtime when the client sends none (Buck2 does not). One value for every worker; see `docs/BUCK2.md`.                                                                                                                                                  |
+| Input                                     | Effect                                                                                                                                                                                                                 |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `worker_replicas_per_node`                | Static mode: worker pods per worker node.                                                                                                                                                                              |
+| `provisioner_workers.{min,max}`           | Provisioner mode: floor and ceiling of the pool. `max` above the node count lets the provisioner queue replacements during a node cycle, at the cost of a Pending pod while it waits. `min = 1` keeps one worker warm. |
+| `cas_pvc_size_gbs`, `cas_local_cache_gbs` | The CAS filesystem tier: on a block volume when the HPA is off, on the node disk when it is on. The eviction budgets are derived from these so the tier can never oversubscribe its volume.                            |
+| `cas_replicas`, `cas_max_replicas`        | CAS replica count and the HPA ceiling. Above 1 needs Redis and object storage.                                                                                                                                         |
+| `redis_replicas`, `redis_memory_gbs`      | Redis sizing; `maxmemory` tracks the memory request.                                                                                                                                                                   |
+| `max_action_timeout`                      | The only cap on action runtime when the client sends none (Buck2 does not). One value for every worker; see `docs/BUCK2.md`.                                                                                           |
 
 ## 4. Toolchain image
 
@@ -118,11 +118,11 @@ whichever issued last covering only its own hosts.
 with `chart_version` selecting the release. The chart artifact is license-gated,
 so `nativelink_license_token` is required at both tiers when pulling from the
 registry; Terraform authenticates the pull itself, and no `helm registry login`
-is needed on the host. To install a chart you've already pulled (for example,
-into an air-gapped network), point `chart_source` at its directory or `.tgz`.
+is needed on the host. To install a chart you've already pulled, point
+`chart_source` at its directory or `.tgz`.
 
-The module is written against chart **1.8.6**. `nativelink_image_tag` should
-stay empty, which uses the chart's appVersion (v1.9.4). `worker_init_tag` must
+The module is written against chart **1.10.2**. `nativelink_image_tag` should
+stay empty, which uses the chart's appVersion (v1.10.2). `worker_init_tag` must
 match that appVersion, so bump it whenever you change `chart_version`.
 
 ## 7. When the inputs are not enough
@@ -155,7 +155,7 @@ cd examples/full   # the configuration you deploy from, applied at least once
 terraform plan -out=tfplan
 terraform show -json tfplan | jq -r '.planned_values.root_module.child_modules[].resources[]
   | select(.address == "module.nativelink.helm_release.nativelink") | .values.values[0]' > values.yaml
-helm template nativelink oci://helm.nativelink.dev/nativelink --version 1.8.6 -f values.yaml > /dev/null
+helm template nativelink oci://helm.nativelink.dev/nativelink --version 1.10.2 -f values.yaml > /dev/null
 rm tfplan values.yaml   # both hold the release's passwords
 ```
 

@@ -45,10 +45,15 @@ folder has more.
 # The kubernetes and helm providers must point at the cluster the module
 # creates, like the following. Both get a token from the OCI CLI, signed in
 # with `oci session authenticate --profile-name nativelink`.
+locals {
+  region      = "us-ashburn-1"
+  oci_profile = "nativelink"
+}
+
 provider "oci" {
-  region              = "us-ashburn-1"
+  region              = local.region
   auth                = "SecurityToken"
-  config_file_profile = "nativelink"
+  config_file_profile = local.oci_profile
 }
 
 provider "kubernetes" {
@@ -58,7 +63,7 @@ provider "kubernetes" {
   exec {
     api_version = "client.authentication.k8s.io/v1beta1"
     command     = "oci"
-    args        = ["ce", "cluster", "generate-token", "--cluster-id", module.nativelink.cluster_id, "--region", "us-ashburn-1", "--auth", "security_token", "--profile", "nativelink"]
+    args        = ["ce", "cluster", "generate-token", "--cluster-id", module.nativelink.cluster_id, "--region", local.region, "--auth", "security_token", "--profile", local.oci_profile]
   }
 }
 
@@ -70,7 +75,7 @@ provider "helm" {
     exec {
       api_version = "client.authentication.k8s.io/v1beta1"
       command     = "oci"
-      args        = ["ce", "cluster", "generate-token", "--cluster-id", module.nativelink.cluster_id, "--region", "us-ashburn-1", "--auth", "security_token", "--profile", "nativelink"]
+      args        = ["ce", "cluster", "generate-token", "--cluster-id", module.nativelink.cluster_id, "--region", local.region, "--auth", "security_token", "--profile", local.oci_profile]
     }
   }
 }
@@ -81,10 +86,15 @@ module "nativelink" {
 
   tenancy_ocid             = "ocid1.tenancy.oc1..REPLACE"
   compartment_ocid         = "ocid1.compartment.oc1..REPLACE"
-  region                   = "us-ashburn-1"
+  region                   = local.region
   tier                     = "mvp"
-  api_allowed_cidrs        = ["203.0.113.0/24"] # your office or VPN egress
+  api_allowed_cidrs        = var.api_allowed_cidrs
   nativelink_license_token = var.nativelink_license_token
+}
+
+variable "api_allowed_cidrs" {
+  description = "Public CIDRs that may reach the cluster API: your IP as a /32, or your office or VPN egress range."
+  type        = list(string)
 }
 
 variable "nativelink_license_token" {
@@ -105,6 +115,9 @@ Then deploy. The first apply takes about 20 minutes:
 
 ```sh
 export TF_VAR_nativelink_license_token="..."
+# Your public IPv4 address, which https://ipinfo.io/ip also shows in a browser.
+# Use your office or VPN egress range instead if you have one.
+export TF_VAR_api_allowed_cidrs="[\"$(curl -4 -s https://ipinfo.io/ip)/32\"]"
 terraform init
 terraform apply
 ```
@@ -137,8 +150,8 @@ bazel build //... \
 ```
 
 `terraform output bazel_flags` prints the same flags with `CAS_IP` in place of
-the address. Workers run `worker_image`, `buildpack-deps:bookworm` unless you
-set it, so replace it with an image that carries your toolchain.
+the address. Workers run `worker_image`, `docker.io/buildpack-deps:bookworm`
+unless you set it, so replace it with an image that carries your toolchain.
 
 To reach the CAS without a port-forward, set `cas_load_balancer = "public"`.
 It still accepts only `api_allowed_cidrs`.
@@ -169,6 +182,19 @@ Its `bazel_flags` also send build events (`--bes_backend`), link results in
 the UI (`UI_IP`, from `ui_endpoint_command`) and name the worker image each
 action runs in (`container-image`).
 
+To move an `mvp` install to `full`, make the changes above, then replace the Helm
+release (`nativelink` is the module block's name in the Usage example):
+
+```sh
+terraform apply -replace=module.nativelink.helm_release.nativelink
+```
+
+A plain `terraform apply` fails with `PASSWORDS ERROR`: the chart's MongoDB
+creates its password only on a first install, and moving to `full` adds it to a
+release that already exists. The replace uninstalls the release and installs it
+again, so builds stop for a few minutes, the CAS load balancer can get a new
+address, and the `mvp` cache is lost. The cluster and its nodes stay.
+
 The [examples](https://github.com/TraceMachina/terraform-oci-nativelink/tree/main/examples)
 show the tiers with explicit node shapes:
 [`mvp`](https://github.com/TraceMachina/terraform-oci-nativelink/tree/main/examples/mvp),
@@ -195,9 +221,9 @@ outside the cluster reaches them.
 **Use x86_64 shapes.** The published worker images are amd64 only, so Ampere
 shapes such as `VM.Standard.A1.Flex` would sit empty.
 
-**Air-gapped installs.** To install a chart you've already pulled, set
+**Chart source.** To install from a chart you've already downloaded, set
 `chart_source` to its directory or `.tgz`. The module is written against chart
-**1.8.6** (NativeLink **v1.9.4**); `chart_version` selects another.
+**1.10.2** (NativeLink **v1.10.2**); `chart_version` selects another.
 
 More: [`docs/CUSTOMIZING.md`](https://github.com/TraceMachina/terraform-oci-nativelink/blob/main/docs/CUSTOMIZING.md)
 covers every input, and
@@ -208,7 +234,8 @@ covers pointing Buck2 at the deployment.
 
 ## Removing it
 
-`terraform destroy` removes everything the module created.
+`terraform destroy` removes everything the module created. In tier `full`,
+empty the bucket first: OCI does not delete a bucket that still holds objects.
 
 ## Contributing
 

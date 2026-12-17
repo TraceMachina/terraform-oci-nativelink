@@ -3,7 +3,8 @@
 # this tier runs is public; the license token is still needed to pull the chart.
 
 module "nativelink" {
-  source = "../.."
+  source  = "TraceMachina/nativelink/oci"
+  version = "~> 0.1"
 
   tenancy_ocid      = var.tenancy_ocid
   compartment_ocid  = var.compartment_ocid
@@ -39,6 +40,6 @@ module "nativelink" {
   # gateway; a different VCN also needs peer_drg_ocid.
   reachable_vm_cidrs = []
 
-  # Private NLB: reachable from the tenancy, not from the internet.
+  # Private NLB: a VCN address, still limited to api_allowed_cidrs.
   cas_load_balancer = "internal"
 }

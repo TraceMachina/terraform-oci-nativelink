@@ -256,9 +256,9 @@ variable "max_pods_per_node" {
 # ─────────────────────────────────────────────────────────────────────────────
 
 variable "chart_version" {
-  description = "Version of the NativeLink enterprise Helm chart. This module is written against 1.8.6. Ignored when chart_source is a local path, where Chart.yaml decides."
+  description = "Version of the NativeLink enterprise Helm chart. This module is written against 1.10.2. Ignored when chart_source is a local path, where Chart.yaml decides."
   type        = string
-  default     = "1.8.6"
+  default     = "1.10.2"
 }
 
 variable "extra_values" {
@@ -294,7 +294,7 @@ variable "chart_source" {
         `helm registry login` is required.
 
       - a local path to an unpacked chart directory or a packaged .tgz that
-        you've already pulled, e.g. into an air-gapped network.
+        you've already pulled.
   EOT
   type        = string
   default     = "oci://helm.nativelink.dev/nativelink"
@@ -387,7 +387,7 @@ variable "object_storage_user_ocid" {
 variable "nativelink_image_tag" {
   description = <<-EOT
     Overrides the NativeLink CAS/worker image tag. Empty uses the chart
-    appVersion, which is v1.9.4 for chart 1.8.6 and is what you want.
+    appVersion, which is v1.10.2 for chart 1.10.2 and is what you want.
 
     Do not pin below v1.6.5. The chart defaults cas.bep.keyTtlSeconds to 86400,
     but `key_ttl_s` only reached NativeLink in v1.6.5, and RedisSpec does not
@@ -410,7 +410,8 @@ variable "cas_load_balancer" {
     How Bazel clients reach the CAS on :50051 (and BEP on :50081).
 
       "internal" — OCI Network Load Balancer with a private VCN address.
-                   Reachable from other VMs in the tenancy, not the internet.
+                   Reachable from api_allowed_cidrs routed into the VCN, not
+                   the internet.
       "public"   — Network Load Balancer with a public address.
       "none"     — ClusterIP only; reach it with kubectl port-forward.
 
@@ -529,9 +530,10 @@ variable "prometheus_pvc_size_gbs" {
 
 variable "features" {
   description = <<-EOT
-    Optional NativeLink chart features. All default on so a plain `apply` stands
-    up the full surface; each is separately switchable so a failing deployment
-    can be bisected without editing the values template.
+    Optional NativeLink chart features. All but hints_sync and worker_hpa
+    default on, so a plain `apply` stands up the full surface; each is
+    separately switchable so a failing deployment can be bisected without
+    editing the values template.
 
       monitoring         OTel collector, ServiceMonitors, PodMonitor, Redis
                          exporter, Grafana dashboard. Needs cluster_addons.monitoring.
@@ -640,9 +642,9 @@ variable "provisioner_workers" {
 }
 
 variable "worker_init_tag" {
-  description = "Tag of nativelink-worker-init. Must match the chart's NativeLink appVersion (v1.9.4 for chart 1.8.6): the init container copies the worker binary that the pod then runs. Bump this with chart_version, it does not follow appVersion on its own."
+  description = "Tag of nativelink-worker-init. Must match the chart's NativeLink appVersion (v1.10.2 for chart 1.10.2): the init container copies the worker binary that the pod then runs. Bump this with chart_version, it does not follow appVersion on its own."
   type        = string
-  default     = "v1.9.4"
+  default     = "v1.10.2"
 }
 
 variable "cas_replicas" {

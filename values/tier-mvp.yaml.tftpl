@@ -1,4 +1,4 @@
-# NativeLink chart 1.8.6: minimum viable pool on OKE.
+# NativeLink chart 1.10.2: minimum viable pool on OKE.
 #
 # CAS + RBE scheduler on one system node, ${worker_replicas} build workers pinned
 # one-per-node across the worker pool. Filesystem store on an OCI block volume;
@@ -9,7 +9,7 @@
 
 image:
   repository: ghcr.io/tracemachina/nativelink
-  tag: "" # defaults to the chart appVersion (v1.9.4)
+  tag: "" # defaults to the chart appVersion (v1.10.2)
 
 # Every image this tier runs is public, so no pull Secret exists. The chart's
 # install-time check otherwise fails on the missing default Secret.

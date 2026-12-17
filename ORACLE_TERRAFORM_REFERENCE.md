@@ -1,7 +1,7 @@
 # NativeLink on Oracle Kubernetes Engine: reference
 
-How this module runs the NativeLink Enterprise chart (`1.8.6`, NativeLink
-`v1.9.4`) on OCI Container Engine for Kubernetes, with pods able to reach
+How this module runs the NativeLink Enterprise chart (`1.10.2`, NativeLink
+`v1.10.2`) on OCI Container Engine for Kubernetes, with pods able to reach
 ordinary compute instances elsewhere in the same tenancy. It builds two tiers
 off one variable:
 
@@ -243,10 +243,10 @@ CAS blobs ≥ 4 MB going to the Object Storage bucket.
 ./
 ├── versions.tf     provider pins (helm 2.x — 3.x changed the block syntax)
 ├── variables.tf    all inputs
-├── network.tf      VCN, 4 subnets, gateways, route tables, 5 NSGs
+├── network.tf      VCN, 4 subnets, gateways, route tables, 6 NSGs
 ├── cluster.tf      OKE cluster + system/worker node pools, growfs cloud-init
 ├── storage.tf      bucket + Customer Secret Key (tier "full")
-├── nativelink.tf   sizing math, Secrets, helm_release
+├── main.tf         sizing math, Secrets, helm_release
 ├── outputs.tf      endpoints, NSG OCID, Bazel flags
 ├── values/         tier-mvp / tier-full Helm values templates
 └── examples/       root configurations, with the providers' OKE exec auth
@@ -265,7 +265,7 @@ of a node's vCPU (6 of 8) and 60% of its memory, which makes a second pod
 unschedulable. Change `worker_pool` and the sizing follows; set
 `worker_replicas_per_node` above 1 to deliberately stack them.
 
-Rendered from the defaults:
+Rendered from `examples/mvp` (4-OCPU, 32 GB worker nodes):
 
 |                 | Value                                                              |
 | --------------- | ------------------------------------------------------------------ |
@@ -273,7 +273,7 @@ Rendered from the defaults:
 | Per worker      | requests 6 CPU / 19Gi / 60Gi ephemeral; limits 7 CPU / 24Gi / 80Gi |
 | Advertised      | `cpuCount: 6000`, `memoryKb: 19000000`, `ISA: x86-64`              |
 | CAS             | 1 replica, `filesystem`, 200Gi `oci-bv` PVC                        |
-| Exposure        | private NLB on `:50051` / `:50052`                                 |
+| Exposure        | private NLB on `:50051`                                            |
 
 Also set: `preferSpot: false` (the chart's default adds a nodeAffinity preference
 for `eks.amazonaws.com/capacityType=SPOT`, a label no OKE node carries) and
@@ -283,7 +283,7 @@ for `eks.amazonaws.com/capacityType=SPOT`, a label no OKE node carries) and
 Point a build at it:
 
 ```sh
-CAS=$(kubectl -n nativelink get svc nativelink-cas \
+CAS=$(kubectl -n nativelink get svc nativelink-cas-lb \
         -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
 
 bazel build //... \
@@ -320,8 +320,8 @@ Extra Bazel flag for build history to reach the dashboard:
 ```
 
 The system pool must be bigger for tier 2 — Redis alone requests 12Gi across two
-replicas. `examples/full` uses 2 × (4 OCPU / 64 GB); the tier-1
-default of a single 32 GB node will leave pods `Pending`.
+replicas. `examples/full` uses 2 × (4 OCPU / 64 GB); the single 32 GB system
+node of `examples/mvp` will leave pods `Pending`.
 
 ---
 
@@ -347,7 +347,7 @@ kubectl get nodes -o json \
   | jq -r '.items[] | "\(.metadata.name) \(.status.allocatable["ephemeral-storage"])"'
 
 # 4. The load balancer provisioned.
-kubectl -n nativelink get svc nativelink-cas
+kubectl -n nativelink get svc nativelink-cas-lb
 ```
 
 Tier 2 only:
@@ -398,7 +398,7 @@ Tenancy-side, before the first apply:
 ### Where the chart comes from
 
 `chart_source` defaults to `oci://helm.nativelink.dev/nativelink`, and
-`chart_version` to `1.8.6`. Terraform authenticates that pull itself with
+`chart_version` to `1.10.2`. Terraform authenticates that pull itself with
 `nativelink_license_token`, so the Terraform host needs no prior
 `helm registry login` and no local `helm` binary.
 
@@ -408,12 +408,11 @@ _artifact_ is license-gated even though every _image_ tier 1 runs is public.
 Only tier 2 additionally uses the token as an in-cluster image pull secret, for
 the gated UI, self-service API and BEP ETL images.
 
-To install a chart you've already pulled with your token (for example, into an
-air-gapped network), point `chart_source` at it on the Terraform host — an
-unpacked directory or a packaged `.tgz`:
+To install a chart you've already pulled with your token, point `chart_source`
+at it on the Terraform host — an unpacked directory or a packaged `.tgz`:
 
 ```hcl
-chart_source = "/path/to/nativelink-1.8.6.tgz"
+chart_source = "/path/to/nativelink-1.10.2.tgz"
 ```
 
 `chart_version` is ignored in that case, and the pull credentials are omitted.
@@ -425,8 +424,10 @@ chart_source = "/path/to/nativelink-1.8.6.tgz"
 - `cluster_type` defaults to `ENHANCED_CLUSTER`, which bills a per-cluster hourly
   SKU. `BASIC_CLUSTER` carries no cluster charge and still supports VCN-native
   pod networking, which is all this module strictly needs.
-- Tier 1's block volumes: 1 × 200Gi CAS + node boot volumes. Tier 2 adds
-  2 × 50Gi Redis + 50Gi Postgres + 50Gi MongoDB.
+- Tier 1's block volumes: 1 × 200Gi CAS + 50Gi Prometheus
+  (`cluster_addons.monitoring`) + node boot volumes. Tier 2 adds 2 × 50Gi
+  Redis + 50Gi Postgres + 50Gi MongoDB, and drops the CAS volume while
+  `features.cas_hpa` is on.
 - The worker pool is a fixed-size node pool. The chart also ships a queue-aware
   **worker provisioner** (`workers.workerProvisioner`) that scales worker pods
   from zero against the scheduler queue; it needs Redis, so it's a tier-2
@@ -444,7 +445,7 @@ The chart ships its own documentation. Pull and unpack it to read along:
 
 ```sh
 helm registry login helm.nativelink.dev -u license -p "$LICENSE_TOKEN"
-helm pull oci://helm.nativelink.dev/nativelink --version 1.8.6 --untar
+helm pull oci://helm.nativelink.dev/nativelink --version 1.10.2 --untar
 ```
 
 - `nativelink/values.yaml` — the source of truth for every setting this module
@@ -455,7 +456,7 @@ helm pull oci://helm.nativelink.dev/nativelink --version 1.8.6 --untar
 
 External:
 
-- NativeLink OCI store: [`oci_store.rs`](https://github.com/TraceMachina/nativelink/blob/v1.9.4/nativelink-store/src/oci_store.rs), [`stores.rs`](https://github.com/TraceMachina/nativelink/blob/v1.9.4/nativelink-config/src/stores.rs)
+- NativeLink OCI store: [`oci_store.rs`](https://github.com/TraceMachina/nativelink/blob/v1.10.2/nativelink-store/src/oci_store.rs), [`stores.rs`](https://github.com/TraceMachina/nativelink/blob/v1.10.2/nativelink-config/src/stores.rs)
 - [OCI VCN-Native Pod Networking](https://docs.oracle.com/en-us/iaas/Content/ContEng/Concepts/contengpodnetworking_topic-OCI_CNI_plugin.htm)
 - [OKE network configuration examples](https://docs.oracle.com/en-us/iaas/Content/ContEng/Concepts/contengnetworkconfigexample.htm)
 - [OKE load balancer annotations](https://github.com/oracle/oci-cloud-controller-manager/blob/master/docs/load-balancer-annotations.md)

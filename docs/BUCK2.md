@@ -14,7 +14,9 @@ detection that can fail for reasons that have nothing to do with the cache.
 
 The findings below come from a host-based NativeLink deployment of the v1.0.0
 lineage (a worker whose entrypoint spawned rootless Podman). Each was re-checked
-against the code this module actually deploys rather than carried forward.
+against chart 1.2.1 / NativeLink v1.6.7 rather than carried forward. The module
+now deploys chart 1.10.2 / NativeLink v1.10.2, and they have not been re-checked
+against it.
 
 | #   | Finding                                         | Status on v1.6.7                                                                                                                                                                                                       |
 | --- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

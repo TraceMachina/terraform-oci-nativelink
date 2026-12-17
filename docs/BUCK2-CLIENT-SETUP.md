@@ -146,8 +146,9 @@ For `container-image` specifically:
 - No `docker://` prefix. The string is compared, not parsed.
 - A different tag is a different string, so `:bookworm` and
   `:bookworm-20260901` never match each other.
-- It must equal the chart's `workers.specs[*].platformProperties.containerImage`,
-  or the provisioner pool's `docker_image`, byte for byte.
+- It must equal the chart's `workers.specs[*].platformProperties.containerImage`
+  byte for byte. Under the provisioner, the pool takes the image each action
+  names (`imageFromDemand`).
 
 When it does not match, no worker is ever selected and the action sits in the
 queue. There is no error, no timeout on the client, and nothing in the build

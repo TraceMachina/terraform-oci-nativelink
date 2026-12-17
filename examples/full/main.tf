@@ -6,7 +6,8 @@
 #   curl -fsSL https://curl.se/ca/cacert.pem -o ca-certificates.crt
 
 module "nativelink" {
-  source = "../.."
+  source  = "TraceMachina/nativelink/oci"
+  version = "~> 0.1"
 
   tenancy_ocid      = var.tenancy_ocid
   compartment_ocid  = var.compartment_ocid
