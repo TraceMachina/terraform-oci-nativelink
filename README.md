@@ -12,93 +12,203 @@ Kubernetes. It creates:
   `full`)
 - the NativeLink Enterprise Helm chart
 
+## Before you start
+
+- Terraform 1.5 or later.
+- The OCI CLI, signed in to the tenancy. OKE issues short-lived tokens, so
+  Terraform's `kubernetes` and `helm` providers get theirs from
+  `oci ce cluster generate-token`. The usage below signs in through the
+  browser:
+
+  ```sh
+  oci session authenticate --profile-name nativelink --region us-ashburn-1
+  ```
+
+  A session lasts an hour; `oci session refresh --profile nativelink` extends
+  it, up to 24 hours. To use an API key instead, drop `auth` from the `oci`
+  provider and `"--auth", "security_token"` from the token command, and name
+  the API key's profile.
+
+- `kubectl`, to check the deployment and reach it.
+- A NativeLink Enterprise license token. Both tiers need it to pull the chart,
+  and tier `full` also pulls license-gated images with it.
+- Capacity for the nodes. The defaults use `VM.Standard.E5.Flex`; a trial
+  account reports its limits as `OUT_OF_HOST_CAPACITY` or `LimitExceeded`.
+
 ## Usage
 
+Simple usage is as follows. The
+[examples](https://github.com/TraceMachina/terraform-oci-nativelink/tree/main/examples)
+folder has more.
+
 ```hcl
+# The kubernetes and helm providers must point at the cluster the module
+# creates, like the following. Both get a token from the OCI CLI, signed in
+# with `oci session authenticate --profile-name nativelink`.
+provider "oci" {
+  region              = "us-ashburn-1"
+  auth                = "SecurityToken"
+  config_file_profile = "nativelink"
+}
+
+provider "kubernetes" {
+  host                   = module.nativelink.cluster_endpoint
+  cluster_ca_certificate = base64decode(module.nativelink.cluster_certificate_authority_data)
+
+  exec {
+    api_version = "client.authentication.k8s.io/v1beta1"
+    command     = "oci"
+    args        = ["ce", "cluster", "generate-token", "--cluster-id", module.nativelink.cluster_id, "--region", "us-ashburn-1", "--auth", "security_token", "--profile", "nativelink"]
+  }
+}
+
+provider "helm" {
+  kubernetes {
+    host                   = module.nativelink.cluster_endpoint
+    cluster_ca_certificate = base64decode(module.nativelink.cluster_certificate_authority_data)
+
+    exec {
+      api_version = "client.authentication.k8s.io/v1beta1"
+      command     = "oci"
+      args        = ["ce", "cluster", "generate-token", "--cluster-id", module.nativelink.cluster_id, "--region", "us-ashburn-1", "--auth", "security_token", "--profile", "nativelink"]
+    }
+  }
+}
+
 module "nativelink" {
   source  = "TraceMachina/nativelink/oci"
   version = "~> 0.1"
 
-  tenancy_ocid             = var.tenancy_ocid
-  compartment_ocid         = var.compartment_ocid
+  tenancy_ocid             = "ocid1.tenancy.oc1..REPLACE"
+  compartment_ocid         = "ocid1.compartment.oc1..REPLACE"
   region                   = "us-ashburn-1"
   tier                     = "mvp"
-  api_allowed_cidrs        = ["203.0.113.0/24"]
+  api_allowed_cidrs        = ["203.0.113.0/24"] # your office or VPN egress
   nativelink_license_token = var.nativelink_license_token
+}
+
+variable "nativelink_license_token" {
+  sensitive = true
 }
 ```
 
-The module doesn't configure providers. Configure `oci` for the same region,
-and point `kubernetes` and `helm` at the cluster through the module's
-`cluster_id`, `cluster_endpoint` and `cluster_certificate_authority_data`
-outputs. The examples show the full setup, including session-token auth:
+To read the module's outputs from the shell, as the steps below do, export the
+ones you need from your configuration too:
 
-| Example                                      | What it deploys                                                                                         |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| [`examples/mvp`](examples/mvp)               | The cache and scheduler, plus two build workers. Every image it runs is public.                         |
-| [`examples/full`](examples/full)             | Adds the Web UI, self-service API, build event processing, Redis, Postgres, MongoDB and Object Storage. |
-| [`examples/production`](examples/production) | Tier `full` sized for a real fleet, with the worker provisioner, monitoring and ingress.                |
-
-To run one:
-
-```sh
-cd examples/mvp
-cp terraform.tfvars.example terraform.tfvars   # set OCIDs, region and CIDRs
-export TF_VAR_nativelink_license_token="..."
-oci session authenticate                       # or set oci_auth = "ApiKey"
-terraform init
-terraform apply
-$(terraform output -raw kubeconfig_command)
-../../scripts/verify-deployment.sh
+```hcl
+output "kubeconfig_command" { value = module.nativelink.kubeconfig_command }
+output "cas_endpoint_command" { value = module.nativelink.cas_endpoint_command }
+output "bazel_flags" { value = module.nativelink.bazel_flags }
 ```
 
-## Requirements
+Then deploy. The first apply takes about 20 minutes:
 
-- Terraform 1.5 or later, and the OCI CLI on the machine that runs it: OKE
-  issues short-lived tokens, so the examples' `kubernetes` and `helm`
-  providers authenticate with `oci ce cluster generate-token`.
-- A NativeLink Enterprise license token. The chart at
-  `oci://helm.nativelink.dev/nativelink` needs it at both tiers, and tier
-  `full` also uses it to pull the license-gated images. To install a chart
-  you've already pulled (for example, into an air-gapped network), set
-  `chart_source` to its directory or `.tgz`.
-- Tier `full` also needs `object_storage_user_ocid` and a full CA bundle in
-  `ca_bundle_file` (see below).
-- Written against chart **1.8.6** (NativeLink **v1.9.4**).
+```sh
+export TF_VAR_nativelink_license_token="..."
+terraform init
+terraform apply
+```
+
+Check that everything came up:
+
+```sh
+$(terraform output -raw kubeconfig_command)
+bash .terraform/modules/nativelink/scripts/verify-deployment.sh
+```
+
+## Point a build at it
+
+The CAS load balancer is internal by default. From a machine in the VCN, or
+one routed into it, `terraform output -raw cas_endpoint_command` prints a
+command that returns its address. From anywhere else, forward the port through
+the Kubernetes API:
+
+```sh
+kubectl -n nativelink port-forward svc/nativelink-cas 50051:50051
+```
+
+Then run a build against it:
+
+```sh
+bazel build //... \
+  --remote_executor=grpc://localhost:50051 \
+  --remote_cache=grpc://localhost:50051 \
+  --remote_instance_name=main
+```
+
+`terraform output bazel_flags` prints the same flags with `CAS_IP` in place of
+the address. Workers run `worker_image`, `buildpack-deps:bookworm` unless you
+set it, so replace it with an image that carries your toolchain.
+
+To reach the CAS without a port-forward, set `cas_load_balancer = "public"`.
+It still accepts only `api_allowed_cidrs`.
 
 ## Tiers
 
 - **`mvp`:** the CAS and RBE scheduler, two build workers on two worker nodes,
   and the CAS on an OCI block volume.
 - **`full`:** adds the Web UI, self-service API, BEP processing, Redis,
-  Postgres and MongoDB, and Object Storage as the durable CAS.
+  Postgres and MongoDB, the worker provisioner, and Object Storage as the
+  durable CAS.
+
+For tier `full`, set `tier = "full"`, name the user the Object Storage key is
+issued to, and give the module a full CA bundle. The chart's own bundle holds
+Amazon roots only, and Object Storage presents a DigiCert chain:
+
+```sh
+curl -fsSL https://curl.se/ca/cacert.pem -o ca-certificates.crt
+```
+
+```hcl
+  tier                     = "full"
+  object_storage_user_ocid = "ocid1.user.oc1..REPLACE"
+  ca_bundle_file           = "${path.root}/ca-certificates.crt"
+```
+
+Its `bazel_flags` also send build events (`--bes_backend`), link results in
+the UI (`UI_IP`, from `ui_endpoint_command`) and name the worker image each
+action runs in (`container-image`).
+
+The [examples](https://github.com/TraceMachina/terraform-oci-nativelink/tree/main/examples)
+show the tiers with explicit node shapes:
+[`mvp`](https://github.com/TraceMachina/terraform-oci-nativelink/tree/main/examples/mvp),
+[`full`](https://github.com/TraceMachina/terraform-oci-nativelink/tree/main/examples/full), and
+[`production`](https://github.com/TraceMachina/terraform-oci-nativelink/tree/main/examples/production),
+tier `full` sized for a real fleet with monitoring and ingress.
 
 ## Good to know
 
 **Object Storage is reached through its S3-compatible API.** The CAS signs with
 a Customer Secret Key, which OCI issues only to users, hence
 `object_storage_user_ocid`. Any build can read that key, so make it a dedicated
-user with access to this bucket only. The chart's bundled CA certificates are
-Amazon roots only and OCI presents a DigiCert chain, so tier `full` needs a
-full bundle: `curl -fsSL https://curl.se/ca/cacert.pem -o ca-certificates.crt`.
+user with access to this bucket only. OCI allows two such keys per user.
 
 **Pods use VCN addresses.** With VCN-native pod networking, pod traffic leaves
 from the pod subnet, not the node subnet, so anything NativeLink must reach
 should allow the `pod_subnet_cidr` output. To reach instances in another VCN,
 set `reachable_vm_cidrs` and `peer_drg_ocid`.
 
+**Load balancers follow `api_allowed_cidrs` even when internal.** Their
+network security groups admit only those ranges, so with it empty nothing
+outside the cluster reaches them.
+
 **Use x86_64 shapes.** The published worker images are amd64 only, so Ampere
 shapes such as `VM.Standard.A1.Flex` would sit empty.
 
-**Check capacity first.** A trial account reports its limits as
-`OUT_OF_HOST_CAPACITY` or `LimitExceeded`; see
-[`examples/production`](examples/production/main.tf).
+**Air-gapped installs.** To install a chart you've already pulled, set
+`chart_source` to its directory or `.tgz`. The module is written against chart
+**1.8.6** (NativeLink **v1.9.4**); `chart_version` selects another.
 
-More: [`docs/CUSTOMIZING.md`](docs/CUSTOMIZING.md) covers every input, and
-[`ORACLE_TERRAFORM_REFERENCE.md`](ORACLE_TERRAFORM_REFERENCE.md) the
-architecture and troubleshooting. [`buck2-test/`](buck2-test/) is a small Buck2
-project that drives a remote build through the deployment
-([`docs/BUCK2.md`](docs/BUCK2.md), [`docs/BUCK2-CLIENT-SETUP.md`](docs/BUCK2-CLIENT-SETUP.md)).
+More: [`docs/CUSTOMIZING.md`](https://github.com/TraceMachina/terraform-oci-nativelink/blob/main/docs/CUSTOMIZING.md)
+covers every input, and
+[`ORACLE_TERRAFORM_REFERENCE.md`](https://github.com/TraceMachina/terraform-oci-nativelink/blob/main/ORACLE_TERRAFORM_REFERENCE.md)
+the architecture and troubleshooting.
+[`docs/BUCK2.md`](https://github.com/TraceMachina/terraform-oci-nativelink/blob/main/docs/BUCK2.md)
+covers pointing Buck2 at the deployment.
+
+## Removing it
+
+`terraform destroy` removes everything the module created.
 
 ## Contributing
 
@@ -108,5 +218,5 @@ would overwrite them. To report a problem or suggest a change, open an issue.
 
 ## License
 
-Apache 2.0. See [LICENSE](LICENSE). The NativeLink Enterprise chart and images
-are licensed separately.
+Apache 2.0. See [LICENSE](https://github.com/TraceMachina/terraform-oci-nativelink/blob/main/LICENSE).
+The NativeLink Enterprise chart and images are licensed separately.
