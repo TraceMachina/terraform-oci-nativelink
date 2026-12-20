@@ -8,7 +8,10 @@
 #
 # Requires KUBECONFIG to point at the cluster, or --context passed through
 # KUBECTL_ARGS. Never relies on the current-context, which drifts between
-# clusters.
+# clusters. Optional env vars for Object Storage write verification (tier
+# "full"); the oci CLI reads OCI_CLI_PROFILE and OCI_CLI_AUTH itself:
+#   OCI_BUCKET=$(terraform output -json object_storage_bucket | jq -r .bucket) \
+#   OCI_CLI_PROFILE=nativelink OCI_CLI_AUTH=security_token ./scripts/verify-deployment.sh
 
 set -uo pipefail
 
@@ -38,16 +41,19 @@ else
 fi
 
 # Restarts are the signal that matters on a fresh install. CAS and the
-# provisioner restarting ~3x on a cold cluster is a known Redis DNS race and is
-# benign; anything still climbing minutes later is not.
+# provisioner restarting a few times on a cold cluster is a known Redis DNS race
+# and is benign (slow volume attach can stretch it to ~5); anything still
+# climbing minutes later is not.
+restarted=0
 while read -r name restarts; do
   [[ -z "$name" ]] && continue
+  (( restarts > 0 )) && restarted=1
   if   (( restarts == 0 )); then :
-  elif (( restarts <= 3 )); then note "$name restarted ${restarts}x (cold-start Redis DNS race is expected here)"
+  elif (( restarts <= 5 )); then note "$name restarted ${restarts}x (cold-start Redis DNS race is expected here)"
   else bad "$name restarted ${restarts}x — not a cold-start race"
   fi
 done < <("${KUBECTL[@]}" get pods --no-headers 2>/dev/null | awk '{print $1, $4}')
-(( warn == 0 )) && ok "no pod restarts"
+(( restarted == 0 )) && ok "no pod restarts"
 
 hdr "CAS reachable over gRPC"
 CAS_IP="$("${KUBECTL[@]}" get svc -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.loadBalancer.ingress[0].ip}{"\n"}{end}' 2>/dev/null | awk '/-cas-lb /{print $2}')"
@@ -76,7 +82,7 @@ if command -v oci >/dev/null 2>&1 && [[ -n "${OCI_BUCKET:-}" ]]; then
     note "bucket $OCI_BUCKET is empty — expected until a build above cas.lowerStoreSizeThresholdBytes (4M) runs"
   fi
 else
-  note "set OCI_BUCKET (and have the oci CLI authenticated) to check bucket writes"
+  note "set OCI_BUCKET (and OCI_CLI_PROFILE / OCI_CLI_AUTH for a session profile) to check bucket writes"
 fi
 
 hdr "CAS store provider and Service"
@@ -160,7 +166,7 @@ if [[ -n "$hpa" ]]; then
   if grep -q "<unknown>" <<<"$hpa"; then
     bad "HPA targets read <unknown> — metrics-server is not serving metrics.k8s.io"
   else
-    ok "HPA has live metrics: $(awk '{print $1" "$3}' <<<"$hpa" | tr '\n' ' ')"
+    ok "HPA has live metrics: $(awk '{print $1}' <<<"$hpa" | tr '\n' ' ')"
   fi
 else
   note "no HPA objects"

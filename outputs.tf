@@ -29,13 +29,14 @@ output "cluster_certificate_authority_data" {
 }
 
 output "kubeconfig_command" {
-  description = "Write a kubeconfig for this cluster."
+  description = "Merge credentials for this OKE cluster into ~/.kube/config (--file picks another file). Add --profile and --auth to use a profile other than DEFAULT; --with-auth-context writes them into the kubeconfig too."
   value = join(" ", [
     "oci ce cluster create-kubeconfig",
     "--cluster-id ${oci_containerengine_cluster.this.id}",
     "--region ${var.region}",
     "--token-version 2.0.0",
     "--kube-endpoint ${var.api_endpoint_is_public ? "PUBLIC_ENDPOINT" : "PRIVATE_ENDPOINT"}",
+    "--with-auth-context",
   ])
 }
 

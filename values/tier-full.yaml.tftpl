@@ -259,17 +259,19 @@ ${cas_service_annotations}
         intervalS: 60
         numBuilds: 100
 
-    # Bazel remote persistent workers. This is the chart's ONLY knob for them
-    # and it is scheduler-side: it declares supports-workers,
-    # requires-worker-protocol, persistentWorkerKey and persistentWorkerTool
-    # as `ignore` platform properties. On NativeLink 1.6.6+ (the pinned image)
-    # the scheduler matches undeclared properties dynamically, so this is
-    # optional; it is kept on so the contract is explicit. The worker needs
-    # nothing: it decides per action from supports-workers=1, and its pool
-    # sizing is compiled in. The 1.2.0 knobs maxPersistentWorkers /
-    # idleTimeoutS / maxInstancesPerKey were read by nothing and fail the
-    # render since 1.2.1. Works with both worker modes; the provisioner
-    # pre-declares the same four keys as `priority` so a per-action
+    # Bazel remote persistent workers, scheduler side only: this declares
+    # supports-workers, requires-worker-protocol, persistentWorkerKey,
+    # persistentWorkerProtocol and persistentWorkerTool as `ignore` platform
+    # properties. It does not turn the worker's pool on or off;
+    # workers.persistentWorkers.enabled does, and the pool is on by default.
+    # On NativeLink 1.6.6+ the scheduler matches undeclared properties
+    # dynamically, so this is optional; it is kept on so the contract is
+    # explicit. From NativeLink v1.10.3 the worker pools only actions that
+    # carry persistentWorkerKey (Bazel's --experimental_remote_mark_tool_inputs).
+    # The 1.2.0 knobs maxPersistentWorkers / idleTimeoutS / maxInstancesPerKey
+    # were read by nothing and fail the render since 1.2.1. Works with both
+    # worker modes; the
+    # provisioner pre-declares the same keys as `priority` so a per-action
     # persistentWorkerKey still claims a pool.
     persistentWorkers:
       enabled: ${feature_persistent_workers}

@@ -10,6 +10,8 @@ Kubernetes. It creates:
   VCN-native pod networking
 - an Object Storage bucket for the cache, with a Customer Secret Key (tier
   `full`)
+- metrics-server, ingress-nginx and kube-prometheus-stack with Grafana,
+  in both tiers (`cluster_addons` turns them off)
 - the NativeLink Enterprise Helm chart
 
 ## Before you start
@@ -42,6 +44,17 @@ Simple usage is as follows. The
 folder has more.
 
 ```hcl
+# Without this, Terraform reads `provider "oci"` below as hashicorp/oci, and
+# the module's oracle/oci provider falls back to the DEFAULT profile.
+terraform {
+  required_providers {
+    oci = {
+      source  = "oracle/oci"
+      version = "~> 6.0"
+    }
+  }
+}
+
 # The kubernetes and helm providers must point at the cluster the module
 # creates, like the following. Both get a token from the OCI CLI, signed in
 # with `oci session authenticate --profile-name nativelink`.
@@ -109,6 +122,8 @@ ones you need from your configuration too:
 output "kubeconfig_command" { value = module.nativelink.kubeconfig_command }
 output "cas_endpoint_command" { value = module.nativelink.cas_endpoint_command }
 output "bazel_flags" { value = module.nativelink.bazel_flags }
+output "ui_endpoint_command" { value = module.nativelink.ui_endpoint_command }
+output "object_storage_bucket" { value = module.nativelink.object_storage_bucket }
 ```
 
 Then deploy. The first apply takes about 20 minutes:
@@ -122,12 +137,34 @@ terraform init
 terraform apply
 ```
 
+If your network leaves through more than one public address, list each of
+them, or use the egress range. When the cluster API refuses the address in
+use, Helm waits up to 15 minutes and then fails with `Kubernetes cluster
+unreachable`; add the address and run `terraform apply` again.
+
 Check that everything came up:
 
 ```sh
-$(terraform output -raw kubeconfig_command)
+$(terraform output -raw kubeconfig_command) --profile nativelink --auth security_token
 bash .terraform/modules/nativelink/scripts/verify-deployment.sh
 ```
+
+The first command merges the cluster into `~/.kube/config`, even with
+`KUBECONFIG` set (add `--file <path>` for another file), and makes it the
+current context. It writes `--profile` and `--auth` into the kubeconfig too;
+leave them out to use an API key in `DEFAULT`. In tier `full`, pass the
+bucket and profile to the script as well, so it checks that the cache is
+being written:
+
+```sh
+OCI_BUCKET=$(terraform output -json object_storage_bucket | jq -r .bucket) \
+  OCI_CLI_PROFILE=nativelink OCI_CLI_AUTH=security_token \
+  bash .terraform/modules/nativelink/scripts/verify-deployment.sh
+```
+
+If `terraform apply` or `terraform destroy` stops on a Kubernetes API error,
+such as `the server is currently unable to handle the request` or `context
+deadline exceeded`, run it again: it carries on from where it stopped.
 
 ## Point a build at it
 
@@ -148,6 +185,12 @@ bazel build //... \
   --remote_cache=grpc://localhost:50051 \
   --remote_instance_name=main
 ```
+
+In tier `full`, also forward `50081:50081`, which carries build events, and
+add `--bes_backend=grpc://localhost:50081` and the `container-image` flag from
+`bazel_flags`. The worker provisioner starts the image each action names, so
+an action without one never runs. Tier `mvp` has no build-events port, and
+kubectl refuses the whole port-forward if you name it.
 
 `terraform output bazel_flags` prints the same flags with `CAS_IP` in place of
 the address. Workers run `worker_image`, `docker.io/buildpack-deps:bookworm`
@@ -236,6 +279,11 @@ covers pointing Buck2 at the deployment.
 
 `terraform destroy` removes everything the module created. In tier `full`,
 empty the bucket first: OCI does not delete a bucket that still holds objects.
+
+```sh
+oci os object bulk-delete --force --profile nativelink --auth security_token \
+  --bucket-name "$(terraform output -json object_storage_bucket | jq -r .bucket)"
+```
 
 ## Contributing
 
